@@ -1,5 +1,6 @@
 """
-Upload a Garmin Connect structured-workout JSON file using zendriver.
+Upload a Garmin Connect structured-workout JSON file using zendriver, then
+send it to your device.
 
 Usage:
     python upload_workouts.py path/to/workout.json
@@ -14,6 +15,10 @@ from *inside* the authenticated page context. The request mirrors what the
 
 Because the request runs in the page itself, it inherits cookies and session
 state automatically.
+
+After the upload, it opens the new workout's page and clicks through the
+"Send to Device" dialog. If the dialog lists anything other than exactly one
+device, it prints what it found and bails out without sending.
 """
 
 import asyncio
@@ -64,6 +69,53 @@ POST_WORKOUT_JS = """
 })()
 """
 
+# Buttons are matched by visible text rather than Garmin's generated class
+# names. Garmin keeps every dialog in the DOM and hides the closed ones, so
+# only an unhidden, fully faded-in dialog counts as open. Elements Python
+# needs to click get a data-zd attribute so zendriver can select them.
+SEND_DIALOG_HELPERS_JS = """
+    const LABEL = 'Send to Device';
+    const buttonsLabelled = (root) => Array.from(root.querySelectorAll('button'))
+        .filter(b => b.innerText.trim() === LABEL);
+    const findSendDialog = () => Array.from(document.querySelectorAll('[role="dialog"]:not([hidden])'))
+        .find(d => getComputedStyle(d).opacity === '1' && buttonsLabelled(d).length);
+"""
+
+
+def send_dialog_js(body: str) -> str:
+    return "(() => {" + SEND_DIALOG_HELPERS_JS + body + "})()"
+
+
+TAG_SEND_BUTTON_JS = send_dialog_js("""
+    const btn = buttonsLabelled(document).find(b => !b.closest('[role="dialog"]'));
+    if (!btn) return false;
+    btn.setAttribute('data-zd', 'open-send-dialog');
+    return true;
+""")
+
+TAG_SEND_DIALOG_JS = send_dialog_js("""
+    const dialog = findSendDialog();
+    if (!dialog) return null;
+    buttonsLabelled(dialog)[0].setAttribute('data-zd', 'confirm-send');
+    const launchGE = dialog.querySelector('#launchGE');
+    if (launchGE) launchGE.setAttribute('data-zd', 'launch-garmin-express');
+    return {
+        devices: Array.from(dialog.querySelectorAll('[class*="deviceName"]'))
+            .map(el => el.innerText.trim()),
+        launchGarminExpress: !!(launchGE && launchGE.checked),
+    };
+""")
+
+LAUNCH_GARMIN_EXPRESS_CHECKED_JS = (
+    "document.querySelector('[data-zd=\"launch-garmin-express\"]').checked"
+)
+
+SEND_DIALOG_CLOSED_JS = send_dialog_js("return !findSendDialog();")
+
+SEND_DIALOG_TEXT_JS = send_dialog_js(
+    "const d = findSendDialog(); return d ? d.innerText : null;"
+)
+
 
 async def is_authenticated(browser) -> bool:
     cookies = await browser.cookies.get_all()
@@ -71,17 +123,23 @@ async def is_authenticated(browser) -> bool:
     return bool(AUTH_COOKIES & names)
 
 
-async def wait_for_csrf_token(page, timeout: float = 10.0) -> None:
-    """Poll until the csrf-token meta tag is present in the document."""
+async def wait_for_js(page, expression: str, what: str, timeout: float = 10.0):
+    """Poll a JS expression until it returns something truthy, and return it."""
     deadline = asyncio.get_event_loop().time() + timeout
     while asyncio.get_event_loop().time() < deadline:
-        found = await page.evaluate(
-            "!!document.querySelector('meta[name=\"csrf-token\"]')"
-        )
-        if found:
-            return
+        result = await page.evaluate(expression)
+        if result:
+            return result
         await asyncio.sleep(0.2)
-    raise RuntimeError("csrf-token meta tag did not appear within timeout")
+    raise RuntimeError(f"timed out waiting for {what}")
+
+
+async def wait_for_csrf_token(page) -> None:
+    await wait_for_js(
+        page,
+        "!!document.querySelector('meta[name=\"csrf-token\"]')",
+        "csrf-token meta tag",
+    )
 
 
 async def wait_for_login(browser, grace_period: float = 5.0) -> None:
@@ -100,6 +158,45 @@ async def wait_for_login(browser, grace_period: float = 5.0) -> None:
     print(">> Waiting for authenticated session...")
     while not await is_authenticated(browser):
         await asyncio.sleep(1)
+
+
+async def click(page, data_zd: str) -> None:
+    element = await page.select(f'[data-zd="{data_zd}"]')
+    await element.click()
+
+
+async def send_to_device(page, workout_id) -> bool:
+    """Click through the workout page's Send to Device dialog."""
+    print("navigating to workout page")
+    await page.get(f"{CONNECT_URL}/modern/workout/{workout_id}")
+    await wait_for_js(page, TAG_SEND_BUTTON_JS, "Send to Device button", timeout=30)
+    await click(page, "open-send-dialog")
+
+    dialog = await wait_for_js(page, TAG_SEND_DIALOG_JS, "Send to Device dialog")
+    devices = dialog["devices"]
+    if len(devices) != 1:
+        print(f"[FAIL] expected exactly one device, found {len(devices)}:")
+        for name in devices:
+            print(f"  {name}")
+        return False
+
+    if dialog["launchGarminExpress"]:
+        await click(page, "launch-garmin-express")
+        if await page.evaluate(LAUNCH_GARMIN_EXPRESS_CHECKED_JS):
+            print("[FAIL] could not untick Launch Garmin Express")
+            return False
+
+    print(f"Syncing to {devices[0]}")
+    await click(page, "confirm-send")
+    try:
+        await wait_for_js(
+            page, SEND_DIALOG_CLOSED_JS, "Send to Device dialog to close", timeout=30
+        )
+    except RuntimeError:
+        print("[FAIL] Send to Device dialog did not close")
+        print(f"  dialog: {await page.evaluate(SEND_DIALOG_TEXT_JS)!r}")
+        return False
+    return True
 
 
 async def main(workout_file: Path) -> int:
@@ -125,15 +222,19 @@ async def main(workout_file: Path) -> int:
         js = POST_WORKOUT_JS % (json.dumps(payload), WORKOUT_ENDPOINT)
         result = await page.evaluate(js, await_promise=True, return_by_value=True)
 
-        if isinstance(result, dict) and result.get("ok"):
-            body = result.get("body") or {}
-            wid = body.get("workoutId") if isinstance(body, dict) else None
-            print(f"[ OK ] status={result.get('status')} workoutId={wid}")
-            return 0
+        if not (isinstance(result, dict) and result.get("ok")):
+            print(f"[FAIL] {workout_file.name}")
+            print(f"  result: {result}")
+            return 1
 
-        print(f"[FAIL] {workout_file.name}")
-        print(f"  result: {result}")
-        return 1
+        body = result.get("body") or {}
+        wid = body.get("workoutId") if isinstance(body, dict) else None
+        print(f"[ OK ] status={result.get('status')} workoutId={wid}")
+        if wid is None:
+            print("[FAIL] no workoutId in response, can't send to device")
+            return 1
+
+        return 0 if await send_to_device(page, wid) else 1
     finally:
         print("stopping browser")
         if page is not None:
