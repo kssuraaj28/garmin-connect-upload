@@ -23,15 +23,19 @@ python3 -m venv .venv
 ## Usage
 
 ```sh
-.venv/bin/python upload_workouts.py path/to/workout.json [more.json ...]
-.venv/bin/python upload_workouts.py path/to/dir_of_json/
+.venv/bin/python upload_workouts.py path/to/workout.json
 ```
 
-You can pass any mix of individual `.json` files and directories. Directories
-are scanned non-recursively for `*.json` files.
+The script uploads exactly one workout file per run.
+
+To upload a workout whose JSON is on the clipboard (macOS, uses `pbpaste`):
+
+```sh
+./upload_from_clipboard.sh
+```
 
 On the **first** run, a Chrome window opens to `connect.garmin.com` and waits
-for you to log in. Once the session cookies are set, the script POSTs each
+for you to log in. Once the session cookies are set, the script POSTs the
 workout to `/gc-api/workout-service/workout` and prints the resulting workout
 ID.
 
@@ -50,23 +54,20 @@ If you ever want a clean state, just delete the `.profile/` directory.
 1. Launch Chrome via zendriver with `user_data_dir=./.profile`.
 2. Navigate to `https://connect.garmin.com/modern/workouts` and wait for the
    auth cookies (`SESSIONID` / `GARMIN-SSO-GUID`) to appear.
-3. Wait for the `<meta name="csrf-token">` tag to be present on the page.
-4. For each workout file:
-   - Strip server-generated fields (`workoutId`, `ownerId`, `createdDate`,
-     `updatedDate`, `author`, `estimatedDurationInSecs`,
-     `estimatedDistanceInMeters`).
-   - Recursively null every `stepId` inside `workoutSegments`.
-   - `page.evaluate()` a `fetch()` POST to
-     `/gc-api/workout-service/workout` with the `connect-csrf-token` header
-     read from the meta tag.
-5. Log the resulting workout ID (or the error body) and move on to the next
-   file.
+3. Navigate back to the workouts page (login may have redirected through SSO)
+   and wait for the `<meta name="csrf-token">` tag to be present.
+4. `page.evaluate()` a `fetch()` POST to `/gc-api/workout-service/workout`
+   with the `connect-csrf-token` header read from the meta tag. The workout
+   JSON is sent exactly as exported — Garmin accepts it without stripping
+   server-generated fields or nulling `stepId`s.
+5. Log the resulting workout ID (or the full error response), then close the
+   tab and stop the browser.
 
 ## AI-generated code notice
 
 This project — including the script, this README, and the approach used —
 was written by Claude (Anthropic's Claude Code CLI) in collaboration with a
-human operator. The workout-upload logic is a direct port of the
+human operator. The workout-upload logic is based on the
 `GarminImport` class from the open-source
 [share-your-garmin-workout](https://github.com/fulippo/share-your-garmin-workout)
 Chrome extension by @fulippo. Review the code before running it against
