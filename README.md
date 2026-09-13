@@ -1,7 +1,8 @@
 # garmin-connect-upload
 
 A command-line tool for uploading structured-workout JSON files to
-[Garmin Connect](https://connect.garmin.com). Mirrors the behaviour of the
+[Garmin Connect](https://connect.garmin.com) and sending them to your Garmin
+device. Mirrors the behaviour of the
 [share-your-garmin-workout](https://github.com/fulippo/share-your-garmin-workout)
 Chrome extension's import feature, but from the terminal.
 
@@ -39,6 +40,11 @@ for you to log in. Once the session cookies are set, the script POSTs the
 workout to `/gc-api/workout-service/workout` and prints the resulting workout
 ID.
 
+It then sends the workout to your device and prints `Syncing to <device>`.
+The workout reaches the device on its next sync. If your account has more
+than one device, the script lists them and exits with an error without
+sending.
+
 On subsequent runs, the login step is skipped — see the next section.
 
 ## Persistent browser profile
@@ -60,8 +66,12 @@ If you ever want a clean state, just delete the `.profile/` directory.
    with the `connect-csrf-token` header read from the meta tag. The workout
    JSON is sent exactly as exported — Garmin accepts it without stripping
    server-generated fields or nulling `stepId`s.
-5. Log the resulting workout ID (or the full error response), then close the
-   tab and stop the browser.
+5. Log the resulting workout ID (or the full error response and stop).
+6. Open the new workout's page and click **Send to Device**. In the dialog,
+   check that exactly one device is listed, untick **Launch Garmin Express**,
+   click **Send to Device** and wait for the dialog to close. Buttons are
+   found by their visible text, not Garmin's generated CSS class names.
+7. Close the tab and stop the browser.
 
 ## AI-generated code notice
 
